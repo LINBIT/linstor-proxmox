@@ -52,11 +52,14 @@ sub api {
    # PVE 9:   APIVER 14 f6c3d28b015bfe1038d93b96ab3edcefdc0a70b0 / Introduce `get_identity()` plugin method
    # PVE 9:   APIVER 15 d88e33b49a1b61045dad74882d2eb85609ee607b / Add new `$snapname` parameter to the `volume_resize()` plugin method (unused, we can die on that); other unused snapshot changes we don't use
    # PVE 9:   APIVER 16 3d50f58bc813546c5fa06e9634d80abd0584e01d / Add `volname_for_format()` and friends; only called from the base alloc_image()/rename_volume(), which we don't call
+   # PVE 9:   APIVER 17 3c65a2f9f84f2b3caa75ccadf5dc312374a82809 / Add volume types `vm-vol`, `vm-state` and `ct-vol`; unused, our parse_volname() keeps returning 'images', which is still accepted
+   # PVE 9:   APIVER 17 41b27f4c5ae4561a83cdc0d991d9c71e1b508a9c / Allow `vm-vol`, `vm-state` and `ct-vol` as content types; unused, we keep 'images' and 'rootdir'
+   # PVE 9:   APIVER 17 d0fda5307ebee8cc411885088ad219eec3fd9c71 / plugin metadata for the generated web UI dialog (title, advanced-properties, hidden-properties, display-name); used, see plugindata()/properties()
    #
    # we support all (not all features), we just have to be careful what we return
    # as for example PVE5 would not like a APIVER 3
 
-   my $tested_apiver = 16;
+   my $tested_apiver = 17;
 
    my $apiver = PVE::Storage::APIVER;
    my $apiage = PVE::Storage::APIAGE;
@@ -81,37 +84,66 @@ sub type {
 }
 
 sub plugindata {
-    return { content => [ { images => 1, rootdir => 1 }, { images => 1 } ], };
+    return {
+        content => [ { images => 1, rootdir => 1 }, { images => 1 } ],
+        # the following keys are used by the web UI integration for custom
+        # storage plugins (APIVER 17); older PVE versions ignore them
+        meta => {
+            'display-name' => 'LINSTOR',
+        },
+        'advanced-properties' => {
+            allowtwoprimaries  => 1,
+            apicrt             => 1,
+            apikey             => 1,
+            apica              => 1,
+            statuscache        => 1,
+            clusterlocktimeout => 1,
+            searchdomain       => 1,
+        },
+        'hidden-properties' => {
+            exactsize   => 1,
+            preferlocal => 1,
+        },
+    };
 }
 
 sub properties {
     return {
         controller => {
+            title       => "Controller(s)",
             description => "The IP of the LINSTOR controller (',' separated list allowed)",
             type        => 'string',
             default     => $default_controller,
         },
         resourcegroup => {
+             title       => "Resource Group",
              description => "The name of a LINSTOR resource group which defines the deployment of new VMs.",
              type        => 'string',
              default     => $default_resourcegroup,
         },
         preferlocal => {
-             description => "Prefer to create local storage (yes/no)",
+             title       => "Prefer Local Storage",
+             description => "Prefer to create local storage",
              type        => 'string',
+             enum        => [ 'yes', 'no' ],
              default     => $default_prefer_local_storage,
         },
         exactsize => {
-             description => "Set size in DRBD res files. This allows online moving from another storage (e.g., LVM), but should only be set temporarily (yes/no)",
+             title       => "Exact Size",
+             description => "Set size in DRBD res files. This allows online moving from another storage (e.g., LVM), but should only be set temporarily",
              type        => 'string',
+             enum        => [ 'yes', 'no' ],
              default     => $default_exact_size,
         },
         allowtwoprimaries => {
-             description => "Set allow-two-primaries (if set to 'no' this allows for DRBD protocols other than C, but disables live migration) (yes/no)",
+             title       => "Allow Two Primaries",
+             description => "Set allow-two-primaries (if set to 'no' this allows for DRBD protocols other than C, but disables live migration)",
              type        => 'string',
+             enum        => [ 'yes', 'no' ],
              default     => $default_allow_two_primaries,
         },
         statuscache => {
+             title       => "Status Cache (s)",
              description => "Time in seconds status information is cached, 0 means no extra cache",
              type        => 'integer',
              minimum     => 0,
@@ -119,27 +151,32 @@ sub properties {
              default     => $default_status_cache,
         },
         apicrt => {
+             title       => "API Client Certificate",
              description => "Path to the client certificate.",
              type        => 'string',
              default     => $default_apicrt,
         },
         apikey => {
+             title       => "API Client Key",
              description => "Path to the client private key",
              type        => 'string',
              default     => $default_apikey,
         },
         apica => {
+             title       => "API CA Certificate",
              description => "Path to the CA certificate",
              type        => 'string',
              default     => $default_apica,
         },
         clusterlocktimeout => {
+             title       => "Cluster Lock Timeout (s)",
              description => "Timeout in seconds for the cluster storage lock. 0 means PVE default timeouts.",
              type        => 'integer',
              minimum     => 0,
              default     => $default_clusterlocktimeout,
         },
         searchdomain => {
+             title       => "Search Domain",
              description => "Domain suffix appended to the Proxmox hostname (uname -n). Use when LINSTOR nodes are registered with FQDNs.",
              type        => 'string',
              default     => $default_searchdomain,
