@@ -3,7 +3,7 @@ package PVE::Storage::Custom::LINSTORPlugin;
 use strict;
 use warnings;
 use Carp qw( confess );
-use JSON::XS qw( decode_json );
+use JSON::XS qw( decode_json encode_json );
 use REST::Client;
 use Storable qw(lock_store lock_retrieve);
 use UUID;
@@ -96,6 +96,7 @@ sub plugindata {
             apicrt             => 1,
             apikey             => 1,
             apica              => 1,
+            authtoken          => 1,
             statuscache        => 1,
             clusterlocktimeout => 1,
             searchdomain       => 1,
@@ -103,6 +104,12 @@ sub plugindata {
         'hidden-properties' => {
             exactsize   => 1,
             preferlocal => 1,
+        },
+        # APIVER 11: these are not written to storage.cfg, they are passed
+        # to on_add_hook()/on_update_hook(), we store them on our own (see
+        # update_secrets()). The web UI renders them as password fields.
+        'sensitive-properties' => {
+            authtoken => 1,
         },
     };
 }
@@ -168,6 +175,12 @@ sub properties {
              type        => 'string',
              default     => $default_apica,
         },
+        authtoken => {
+             title       => "Authentication Token",
+             description => "LINSTOR authentication token. Enables https and is sent as bearer token. Has preference over a token in /var/lib/linstor.d/auth.json."
+               . " Can not be unset in the web UI, use 'pvesm set <storage> --delete authtoken'.",
+             type        => 'string',
+        },
         clusterlocktimeout => {
              title       => "Cluster Lock Timeout (s)",
              description => "Timeout in seconds for the cluster storage lock. 0 means PVE default timeouts.",
@@ -199,6 +212,7 @@ sub options {
         apicrt             => { optional => 1 },
         apikey             => { optional => 1 },
         apica              => { optional => 1 },
+        authtoken          => { optional => 1 },
         clusterlocktimeout => { optional => 1 },
         searchdomain       => { optional => 1 },
     };
@@ -286,8 +300,81 @@ sub get_apica {
   return $cfg->{apica} || $default_apica;
 }
 
+# PVE does not store sensitive properties (see plugindata()) in storage.cfg,
+# they are passed to on_add_hook()/on_update_hook() and we have to store them
+# on our own. Like the in-tree plugins we keep them in the (root only, cluster
+# wide) pmxcfs. We use one JSON file per storage, the keys are the names of
+# the properties (e.g., {"authtoken":"..."}).
+sub secrets_file_name {
+    my ($storeid) = @_;
+
+    return "/etc/pve/priv/storage/${storeid}.linstor.json";
+}
+
+sub read_secrets {
+    my ($storeid) = @_;
+
+    my $file = secrets_file_name($storeid);
+    return {} if !-e $file;
+
+    my $secrets = eval { decode_json( PVE::Tools::file_get_contents($file) ) };
+    die "could not read secrets from '$file': $@" if $@;
+    die "'$file' does not contain a JSON object\n" if ref($secrets) ne 'HASH';
+
+    return $secrets;
+}
+
+sub delete_secrets {
+    my ($storeid) = @_;
+
+    my $file = secrets_file_name($storeid);
+    unlink $file or $!{ENOENT} or die "removing '$file' failed: $!\n";
+}
+
+sub write_secrets {
+    my ( $storeid, $secrets ) = @_;
+
+    # do not keep empty files around
+    return delete_secrets($storeid) if !%$secrets;
+
+    my $file = secrets_file_name($storeid);
+    mkdir "/etc/pve/priv/storage";
+    PVE::Tools::file_set_contents( $file, encode_json($secrets) . "\n", 0600, 1 );
+}
+
+# %param: the sensitive properties as passed to on_{add,update}_hook(). A
+# property that is not part of %param is kept, one that is undef is deleted.
+sub update_secrets {
+    my ( $class, $storeid, $secrets, %param ) = @_;
+
+    my $sensitive = $class->plugindata()->{'sensitive-properties'} // {};
+    foreach my $key ( keys %$sensitive ) {
+        next if !exists $param{$key};
+
+        if ( defined $param{$key} ) {
+            $secrets->{$key} = $param{$key};
+        } else {
+            delete $secrets->{$key};
+        }
+    }
+
+    write_secrets( $storeid, $secrets );
+}
+
+sub get_authtoken {
+    my ( $scfg, $storeid ) = @_;
+
+    # PVE < 8.4 (APIVER < 11) does not know about plugin defined sensitive
+    # properties, there the token ends up in storage.cfg like any other option
+    return $scfg->{authtoken} if $scfg->{authtoken};
+
+    return undef if !defined $storeid;
+
+    return read_secrets($storeid)->{authtoken};
+}
+
 sub linstor {
-    my ($scfg) = @_;
+    my ( $scfg, $storeid ) = @_;
 
     my @controllers = split( /,/, get_controllers($scfg) );
 
@@ -302,19 +389,23 @@ sub linstor {
     # We enable https for the following reasons:
     # - client authentication: apicrt and apikey are set
     # - or an explicit CA is set (apica).
-    # - or token authentication should be used (auth.json exists)
-    if ( (defined $apicrt and defined $apikey) or defined $apica or -e $auth_json ) {
-      $proto = "https";
-      $port = "3371";
-    }
+    # - or token authentication should be used (authtoken is set or auth.json exists)
 
-    my $token;
-    if ( -e $auth_json ) {
+    # the authtoken option has preference over auth.json
+    my $token = get_authtoken( $scfg, $storeid );
+    my $token_src = "the 'authtoken' option";
+    if ( !defined $token and -e $auth_json ) {
+        $token_src = "'$auth_json'";
         open my $fh, '<', $auth_json or die "cannot open $auth_json: $!\n";
         my $json = do { local $/; <$fh> };
         close $fh;
         my $data = decode_json($json);
         $token = $data->{token} or die "no 'token' key in $auth_json\n";
+    }
+
+    if ( (defined $apicrt and defined $apikey) or defined $apica or defined $token ) {
+      $proto = "https";
+      $port = "3371";
     }
 
     foreach my $controller (@controllers) {
@@ -336,16 +427,16 @@ sub linstor {
           if $cli->GET('/health')->responseCode() eq '200';
     }
 
-    # still here, check if we have a stale auth.json and a controller with http only
+    # still here, check if we have a (stale) token and a controller with http only
     # make sure to not leak any tokens
-    if ( -e $auth_json ) {
+    if ( defined $token ) {
         foreach my $controller (@controllers) {
             $controller = trim($controller);
             # construct new client, don't set any tokens
             my $cli = REST::Client->new( { host => "http://${controller}:3370" } );
             $cli->addHeader( 'User-Agent', 'linstor-proxmox/' . $PLUGIN_VERSION );
-            die "'$auth_json' exists, no controller was reachable via https, but via http."
-              . " This is not supported, we don't leak tokens! Enable https or remove stale token files on all hosts."
+            die "A token is set via $token_src, no controller was reachable via https, but via http."
+              . " This is not supported, we don't leak tokens! Enable https or remove stale tokens/token files on all hosts."
               if $cli->GET('/health')->responseCode() eq '200';
         }
     }
@@ -403,7 +494,7 @@ sub local_drbd_path_exists {
 }
 
 sub get_dev_path {
-    my ($volname, $scfg) = @_;
+    my ( $volname, $scfg, $storeid ) = @_;
 
     # we have to be a bit careful here, this one is called from contexts where the volname can be a snapname
     die "Not a valid volume name ('$volname')"
@@ -420,7 +511,7 @@ sub get_dev_path {
 
     # For NVMe resources, activate and query API for device path
     if (defined($scfg)) {
-        my $lsc = linstor($scfg);
+        my $lsc = linstor( $scfg, $storeid );
         my $nodename = get_node_name($scfg);
 
         unless ($lsc->resource_exists($linstor_name, $nodename)) {
@@ -446,7 +537,7 @@ sub map_volume {
     $volname = volname_and_snap_to_snapname( $linstor_name, $snap )
       if defined($snap);
 
-    return get_dev_path($volname, $scfg);
+    return get_dev_path( $volname, $scfg, $storeid );
 }
 
 # For APIVER 2
@@ -484,15 +575,51 @@ sub parse_volname {
     die "unable to parse PVE volume name '$volname'\n";
 }
 
-sub filesystem_path {
-    my ( $class, $scfg, $volname, $snapname ) = @_;
+# We need the storage ID to find the authtoken, so like the in-tree plugins
+# that need it (e.g., RBD) we implement path() and not filesystem_path().
+sub path {
+    my ( $class, $scfg, $volname, $storeid, $snapname ) = @_;
 
-    die "filesystem_path: snapshot is not implemented ($snapname)\n" if defined($snapname);
+    die "path: snapshot is not implemented ($snapname)\n" if defined($snapname);
 
     my ( $vtype, $name, $vmid ) = $class->parse_volname($volname);
-    my $path = get_dev_path($volname, $scfg);
+    my $path = get_dev_path( $volname, $scfg, $storeid );
 
     return wantarray ? ( $path, $vmid, $vtype ) : $path;
+}
+
+# filesystem_path() does not get the storage ID and must never be called for
+# this plugin. PVE itself only calls path(), filesystem_path() is only used by
+# methods of the base class. All of those that are reachable for us have to be
+# overridden (and use path()). If we end up here, an override is missing, the
+# backtrace shows which one.
+sub filesystem_path {
+    confess "filesystem_path() is not supported by the LINSTOR plugin,"
+      . " the calling method has to be overridden and has to use path()";
+}
+
+# The inherited one uses filesystem_path(). We do not use file_size_info() of
+# the base class: its parameters changed within PVE 8 without an APIVER bump,
+# and probing the image format of a raw device is pointless anyways. Like the
+# in-tree LVM plugin we report the size of the block device.
+sub volume_size_info {
+    my ( $class, $scfg, $storeid, $volname, $timeout ) = @_;
+
+    my $path = $class->path( $scfg, $volname, $storeid );
+
+    my $size;
+    PVE::Tools::run_command(
+        [ '/sbin/blockdev', '--getsize64', $path ],
+        timeout => $timeout,
+        errmsg  => "can't get size of '$path'",
+        outfunc => sub {
+            my ($line) = @_;
+            die "unexpected output from /sbin/blockdev: $line\n" if $line !~ /^(\d+)$/;
+            $size = int($1);
+        },
+    );
+
+    return wantarray ? ( $size, 'raw', 0, undef ) : $size;
 }
 
 sub create_base {
@@ -530,7 +657,7 @@ sub alloc_image {
     my $linstor_name;
     my $proxmox_name;
 
-    my $lsc       = linstor($scfg);
+    my $lsc       = linstor( $scfg, $storeid );
     my $resources = $lsc->get_resources();
 
     # pvesm defines that '' is used to flag that a name should be generated
@@ -603,7 +730,7 @@ sub alloc_image {
 sub free_image {
     my ( $class, $storeid, $scfg, $volname, $isBase ) = @_;
 
-    my $lsc = linstor($scfg);
+    my $lsc = linstor( $scfg, $storeid );
     my $in_use = 1;
 
     my $linstor_name = pm_name_to_linstor_name($volname);
@@ -630,10 +757,10 @@ sub list_images {
     my $nodename = get_node_name($scfg);
 
     # unlike 'status' this is not called in loops like crazy, we can get a current view via update_...():
-    $cache->{"linstor:resources"} = linstor($scfg)->update_resources()
+    $cache->{"linstor:resources"} = linstor( $scfg, $storeid )->update_resources()
       unless $cache->{"linstor:resources"};
     $cache->{"linstor:resource_definitions"} =
-      linstor($scfg)->update_resource_definitions()
+      linstor( $scfg, $storeid )->update_resource_definitions()
       unless $cache->{"linstor:resource_definitions"};
 
     # TODO:
@@ -663,7 +790,7 @@ sub status {
             $cache->{$cache_key} = lock_retrieve($info_cache);
         } else {
             # plugin uses 0 for disabled cache, LINSTOR -1, but no actual difference, so...
-            my $infos = linstor($scfg)->query_all_size_info($max_age);
+            my $infos = linstor( $scfg, $storeid )->query_all_size_info($max_age);
             $cache->{$cache_key} = $infos;
             lock_store($infos, $info_cache) if $max_age;
         }
@@ -673,7 +800,7 @@ sub status {
     my $avail = $cache->{$cache_key}->{$res_grp}->{space_info}->{available_size_in_kib};
     return undef unless defined($total); # key/RG does not even exist, mark undef == "inactive"
     if ($total == 0) { # might have been called very early on system boot/LINSTOR startup, invalidate caches but continue
-        my $infos = linstor($scfg)->query_all_size_info(-1);
+        my $infos = linstor( $scfg, $storeid )->query_all_size_info(-1);
         $cache->{$cache_key} = $infos;
         lock_store($infos, $info_cache);
     }
@@ -684,6 +811,31 @@ sub status {
     my $used = $total - $avail;
     $used = 0 if $used < 0; # there was a linstor bug in calculating thin storage, at least don't generate negative value
     return ( $total, $avail, $used, 1 );
+}
+
+sub on_add_hook {
+    my ( $class, $storeid, $scfg, %param ) = @_;
+
+    # new storage: start from scratch, do not inherit stale secrets
+    $class->update_secrets( $storeid, {}, %param );
+
+    return undef;
+}
+
+sub on_update_hook {
+    my ( $class, $storeid, $scfg, %param ) = @_;
+
+    $class->update_secrets( $storeid, read_secrets($storeid), %param );
+
+    return undef;
+}
+
+sub on_delete_hook {
+    my ( $class, $storeid, $scfg ) = @_;
+
+    delete_secrets($storeid);
+
+    return undef;
 }
 
 sub activate_storage {
@@ -703,7 +855,7 @@ sub activate_volume {
 
     my $linstor_name = pm_name_to_linstor_name($volname);
 
-    my $lsc = eval { linstor($scfg) };
+    my $lsc = eval { linstor( $scfg, $storeid ) };
     if ($@) {
         # controller unreachable, try to use existing local DRBD device
         die "snapshot activation requires a reachable LINSTOR controller\n" if $snap;
@@ -750,7 +902,7 @@ sub deactivate_volume {
     my $nodename     = get_node_name($scfg);
     my $linstor_name = pm_name_to_linstor_name($volname);
 
-    my $lsc = eval { linstor($scfg) };
+    my $lsc = eval { linstor( $scfg, $storeid ) };
     if ($@) {
         warn "LINSTOR controller unreachable, skipping deactivation for $linstor_name\n";
         return undef;
@@ -783,7 +935,7 @@ sub volume_resize {
     my $size_kib     = ( $size / 1024 );
     my $linstor_name = pm_name_to_linstor_name($volname);
 
-    eval { linstor($scfg)->resize_resource( $linstor_name, $size_kib ); };
+    eval { linstor( $scfg, $storeid )->resize_resource( $linstor_name, $size_kib ); };
     confess $@ if $@;
 
     return 1;
@@ -795,7 +947,7 @@ sub volume_snapshot {
     my $linstor_name = pm_name_to_linstor_name($volname);
     my $snapname     = volname_and_snap_to_snapname( $linstor_name, $snap );
 
-    eval { linstor($scfg)->create_snapshot( $linstor_name, $snapname ); };
+    eval { linstor( $scfg, $storeid )->create_snapshot( $linstor_name, $snapname ); };
     confess $@ if $@;
 
     return 1;
@@ -807,7 +959,7 @@ sub volume_snapshot_rollback {
     my $linstor_name = pm_name_to_linstor_name($volname);
     my $snapname     = volname_and_snap_to_snapname( $linstor_name, $snap );
 
-    eval { linstor($scfg)->rollback_snapshot( $linstor_name, $snapname ); };
+    eval { linstor( $scfg, $storeid )->rollback_snapshot( $linstor_name, $snapname ); };
     confess $@ if $@;
 
     return 1;
@@ -819,7 +971,7 @@ sub volume_snapshot_delete {
     my $linstor_name = pm_name_to_linstor_name($volname);
     my $snapname     = volname_and_snap_to_snapname( $linstor_name, $snap );
 
-    my $lsc = linstor($scfg);
+    my $lsc = linstor( $scfg, $storeid );
 
     # on backup we created a resource from the given snapshot
     # on cleanup we as plugin only get a volume_snapshot_delete
@@ -851,7 +1003,7 @@ sub rename_volume {
     my $linstor_name = pm_name_to_linstor_name($source_volname);
     $target_volname = $linstor_name . "_" . $target_vmid;
 
-    eval { linstor($scfg)->set_vmid( $linstor_name, $target_vmid ); };
+    eval { linstor( $scfg, $storeid )->set_vmid( $linstor_name, $target_vmid ); };
     confess $@ if $@;
 
     return "${storeid}:${target_volname}";
@@ -874,14 +1026,14 @@ sub volume_has_feature {
     if ( $feature eq 'sparseinit' and !$snapname ) {
         my $linstor_name = pm_name_to_linstor_name($volname);
         $features->{sparseinit} = { base => 1, current => 1 }
-          if linstor($scfg)->resource_reads_zeros($linstor_name);
+          if linstor( $scfg, $storeid )->resource_reads_zeros($linstor_name);
     }
 
     # TODO: NVMe resources don't support snapshots at the moment
     if ( $feature eq 'snapshot' ) {
         my $linstor_name = pm_name_to_linstor_name($volname);
         $features->{snapshot} = { current => 0 }
-          if linstor($scfg)->resource_uses_nvme($linstor_name);
+          if linstor( $scfg, $storeid )->resource_uses_nvme($linstor_name);
     }
 
     my ( $vtype, $name, $vmid, $basename, $basevmid, $isBase ) =

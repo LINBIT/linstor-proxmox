@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support for APIVER17
 - metadata for the generated web UI dialog of PVE (storage API 17): display
   name, field titles, advanced and hidden options
+- `authtoken` option ("Authentication Token"): a LINSTOR authentication token
+  set per storage. It has preference over the token in
+  `/var/lib/linstor.d/auth.json`. It is a sensitive property, so it is not
+  written to `storage.cfg`, but to `/etc/pve/priv/storage/<storage>.linstor.json`.
 
 ### Changed
 - `preferlocal`, `exactsize` and `allowtwoprimaries` are now enums that only
