@@ -62,6 +62,8 @@ sub get_images {
         my $proxmox_name;
         if ($linstor_name =~ /^pm-[\da-f]{8}\z/) {
             $owner = $resource_definitions->{$linstor_name}->{vmid};
+            # no 'Aux/pm/vmid' property (e.g., leftover of a failed alloc)
+            next unless defined $owner;
             $proxmox_name = $linstor_name . "_" . $owner;
             next unless valid_uuid_name($proxmox_name);
         }

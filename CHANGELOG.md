@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `preferlocal`, `exactsize` and `allowtwoprimaries` are now enums that only
   accept `yes` and `no` (lower case)
 
+### Fixed
+- "Use of uninitialized value $owner" warning when listing images (e.g.,
+  `pvesm list`) if the resource group contains a `pm-*` resource without the
+  `Aux/pm/vmid` property. Such resources are now skipped silently.
+
 ## 8.3.2 - 2026-10-05
 ### Added
 - Support for APIVER16
