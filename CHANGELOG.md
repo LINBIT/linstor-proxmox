@@ -8,7 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Support for APIVER17
 - metadata for the generated web UI dialog of PVE (storage API 17): display
-  name, field titles, advanced and hidden options
+  name, field titles, advanced and hidden options. This needs at least
+  `libpve-storage-perl` 9.1.18, `pve-manager` 9.2.30 and
+  `proxmox-widget-toolkit` 5.2.14.
 - `authtoken` option ("Authentication Token"): a LINSTOR authentication token
   set per storage. It has preference over the token in
   `/var/lib/linstor.d/auth.json`. It is a sensitive property, so it is not
