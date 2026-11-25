@@ -11,10 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name, field titles, advanced and hidden options. This needs at least
   `libpve-storage-perl` 9.1.18, `pve-manager` 9.2.30 and
   `proxmox-widget-toolkit` 5.2.14.
-- `authtoken` option ("Authentication Token"): a LINSTOR authentication token
-  set per storage. It has preference over the token in
-  `/var/lib/linstor.d/auth.json`. It is a sensitive property, so it is not
-  written to `storage.cfg`, but to `/etc/pve/priv/storage/<storage>.linstor.json`.
+- `authtoken` option ("API Token"): a LINSTOR API token set per storage. It
+  has preference over the token in `/var/lib/linstor.d/auth.json`. It is a
+  sensitive property, so it is not written to `storage.cfg`, but to
+  `/etc/pve/priv/storage/<storage>.linstor.json`.
 
 ### Changed
 - `preferlocal`, `exactsize` and `allowtwoprimaries` are now enums that only

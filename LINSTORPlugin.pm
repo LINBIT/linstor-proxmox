@@ -176,8 +176,8 @@ sub properties {
              default     => $default_apica,
         },
         authtoken => {
-             title       => "Authentication Token",
-             description => "LINSTOR authentication token. Enables https and is sent as bearer token. Has preference over a token in /var/lib/linstor.d/auth.json."
+             title       => "API Token",
+             description => "LINSTOR API token (created with 'linstor controller auth create'). Enables https and is sent as bearer token. Has preference over a token in /var/lib/linstor.d/auth.json."
                . " Can not be unset in the web UI, use 'pvesm set <storage> --delete authtoken'.",
              type        => 'string',
         },
