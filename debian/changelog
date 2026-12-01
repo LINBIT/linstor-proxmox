@@ -1,3 +1,9 @@
+linstor-proxmox (8.4.0-1) experimental; urgency=medium
+
+  * New upstream release
+
+ -- Roland Kammerer <roland.kammerer@linbit.com>  Tue, 01 Dec 2026 12:35:31 +0100
+
 linstor-proxmox (8.4.0~rc.1-1) experimental; urgency=medium
 
   [ Roland Kammerer ]
