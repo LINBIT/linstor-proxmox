@@ -602,6 +602,12 @@ sub filesystem_path {
 # the base class: its parameters changed within PVE 8 without an APIVER bump,
 # and probing the image format of a raw device is pointless anyways. Like the
 # in-tree LVM plugin we report the size of the block device.
+#
+# Do not switch to file_size_info() even after PVE 8 support is dropped. All
+# PVE 9 versions have file_size_info($filename, $timeout, $file_format,
+# $untrusted), so passing 'raw' as format would work there, but the function is
+# explicitly not part of the plugin API and might change again without an
+# APIVER bump. Calling blockdev has no such dependency.
 sub volume_size_info {
     my ( $class, $scfg, $storeid, $volname, $timeout ) = @_;
 
