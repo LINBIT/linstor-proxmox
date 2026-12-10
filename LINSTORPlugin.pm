@@ -994,6 +994,135 @@ sub volume_snapshot_delete {
     return 1;
 }
 
+# Export/import via 'raw+size', used by PVE for everything that is not a live
+# NBD mirror: offline storage migration, remote migration of stopped VMs and of
+# containers (pct remote-migrate), 'pvesm export/import'.
+#
+# A LINSTOR volume is a plain DRBD block device, so this follows the in-tree
+# LVM plugin: the stream is an 8 byte size header followed by the raw data.
+# Snapshots and incremental streams are not supported.
+
+sub volume_export_formats {
+    my ( $class, $scfg, $storeid, $volname, $snapshot, $base_snapshot, $with_snapshots ) = @_;
+
+    # exporting a snapshot would require instantiating a resource from it; not (yet) supported
+    return () if defined($snapshot);
+
+    return $class->volume_import_formats( $scfg, $storeid, $volname, $snapshot,
+        $base_snapshot, $with_snapshots );
+}
+
+sub volume_export {
+    my ( $class, $scfg, $storeid, $fh, $volname, $format, $snapshot, $base_snapshot,
+        $with_snapshots ) = @_;
+
+    die "volume export format $format not available for $class\n"
+      if $format ne 'raw+size';
+    die "cannot export volumes together with their snapshots in $class\n"
+      if $with_snapshots;
+    die "cannot export a snapshot in $class\n"           if defined($snapshot);
+    die "cannot export an incremental stream in $class\n" if defined($base_snapshot);
+
+    # make sure there is a local DRBD device (creates a diskless assignment if needed).
+    # DRBD 9 allows read-only opens while Secondary, so no promotion is required.
+    $class->activate_volume( $storeid, $scfg, $volname );
+
+    my $path = $class->path( $scfg, $volname, $storeid );
+    my $size = $class->volume_size_info( $scfg, $storeid, $volname );
+
+    PVE::Storage::Plugin::write_common_header( $fh, $size );
+    PVE::Tools::run_command(
+        [ 'dd', "if=$path", 'bs=64k', 'status=progress' ],
+        output  => '>&' . fileno($fh),
+        errmsg  => "could not export '$volname'",
+        errfunc => sub { print STDERR "$_[0]\n" },
+    );
+
+    return;
+}
+
+sub volume_import_formats {
+    my ( $class, $scfg, $storeid, $volname, $snapshot, $base_snapshot, $with_snapshots ) = @_;
+
+    return () if $with_snapshots;          # not supported
+    return () if defined($base_snapshot);  # not supported
+
+    return ('raw+size');
+}
+
+sub volume_import {
+    my ( $class, $scfg, $storeid, $fh, $volname, $format, $snapshot, $base_snapshot,
+        $with_snapshots, $allow_rename ) = @_;
+
+    die "volume import format $format not available for $class\n"
+      if $format ne 'raw+size';
+    die "cannot import volumes together with their snapshots in $class\n"
+      if $with_snapshots;
+    die "cannot import an incremental stream in $class\n" if defined($base_snapshot);
+
+    my ( undef, $name, $vmid, undef, undef, undef, $file_format ) =
+      $class->parse_volname($volname);
+    die "cannot import format $format into a volume of format $file_format\n"
+      if $file_format ne 'raw';
+
+    my $lsc = linstor( $scfg, $storeid );
+    my $size_bytes;
+
+    my $allocname = $class->cluster_lock_storage(
+        $storeid,
+        $scfg->{shared},
+        undef,
+        sub {
+            # Prefer a fresh UUID name (the plugin's default naming scheme) whenever
+            # the caller allows renaming; the source name is often a legacy name of
+            # another storage type (e.g. 'vm-100-disk-0'). Only keep the requested
+            # name if renaming is not allowed.
+            my $alloc_name = $name;
+            if ($allow_rename) {
+                $alloc_name = undef;
+            }
+            elsif ( $lsc->resource_exists( pm_name_to_linstor_name($name) ) ) {
+                die "volume $name already exists\n";
+            }
+
+            ($size_bytes) = PVE::Storage::Plugin::read_common_header($fh);
+            my $size_kib = int( ( $size_bytes + 1023 ) / 1024 );
+
+            return $class->alloc_image( $storeid, $scfg, $vmid, 'raw', $alloc_name, $size_kib );
+        },
+    );
+
+    eval {
+        $class->activate_volume( $storeid, $scfg, $allocname );
+        my $path = $class->path( $scfg, $allocname, $storeid )
+          or die "internal error: no path for newly allocated volume $allocname\n";
+
+        # On thin backing storage fresh volumes read zeros, so zero blocks do not
+        # need to be written (keeps thin pools thin on all replicas).
+        my $linstor_name = pm_name_to_linstor_name($allocname);
+        my $sparse = eval { $lsc->resource_reads_zeros($linstor_name) } ? 1 : 0;
+        my @dd_opts = $sparse ? ('conv=sparse') : ();
+
+        if ( PVE::Storage::Plugin->can('import_raw_stream') ) {
+            PVE::Storage::Plugin::import_raw_stream( $fh, $path, $size_bytes, \@dd_opts );
+        }
+        else {    # older PVE: no size verification available
+            PVE::Tools::run_command(
+                [ 'dd', "of=$path", 'bs=64k', @dd_opts ],
+                input   => '<&' . fileno($fh),
+                errfunc => sub { print STDERR "$_[0]\n" },
+            );
+        }
+    };
+    if ( my $err = $@ ) {
+        eval { $class->free_image( $storeid, $scfg, $allocname, 0 ); };
+        warn $@ if $@;
+        die $err;
+    }
+
+    return "$storeid:$allocname";
+}
+
 sub rename_volume {
     my ( $class, $scfg, $storeid, $source_volname, $target_vmid,
         $target_volname )
